@@ -264,9 +264,10 @@ section(flange, 0.0)
   assert.equal(mcpResponses[2].result.content.length, 2);
   assert.equal(mcpResponses[2].result.content[1].type, "image");
   assert.ok(mcpResponses[3].result.content[0].text.includes("solidify"));
-  // Single-part drill-down omits p0/p1 and reports sync status
+  // Single-part drill-down omits p0/p1, reports sync status, and includes compiled CAD features
   const partText = mcpResponses[4].result.content[0].text;
-  assert.ok(partText.includes("- p2:") && !partText.includes("- p0:") && partText.includes("sync: rev=r1"));
+  assert.ok(partText.includes("- p2:") && !partText.includes("- p0:") && partText.includes("sync: rev=r1"), partText);
+  assert.ok(partText.includes("features(p2):") && partText.includes("boss axis=+z r=0.500") && partText.includes("wall_p01="), partText);
   // Delta-first incremental eval collapses unchanged p0, p2 and reports stale render/export
   const incText = mcpResponses[6].result.content[0].text;
   assert.ok(incText.includes("unchanged(2): p0, p2 (all WT=ok)"), incText);
@@ -287,7 +288,7 @@ section(flange, 0.0)
   assert.equal(journal[0].rec, "r1");
   assert.equal(journal[4].stale_render, true);
   assert.equal(journal[5].stale_render, false);
-  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, batch paths[], view, inspect(part), delta-first, staleness, --log)");
+  console.log("PASS 5/5: MCP stdio server bin/forma-mcp.mjs (fused eval+out, batch paths[], view, inspect(part+features), delta-first, staleness, --log)");
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

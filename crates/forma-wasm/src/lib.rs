@@ -499,3 +499,33 @@ pub extern "C" fn forma_session_invariants(id: u32, part_ptr: *const u8, part_le
         s.set_ok_str(payload)
     })
 }
+
+/// Compile (lazily cached) geometric features for the current or named part.
+#[no_mangle]
+pub extern "C" fn forma_session_features(id: u32, part_ptr: *const u8, part_len: usize) -> u32 {
+    let part_opt = match unsafe { read_utf8(part_ptr, part_len) } {
+        Ok(s) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(e) => return STATE.with(|st| st.borrow_mut().set_err(e)),
+    };
+    STATE.with(|st| {
+        let mut s = st.borrow_mut();
+        let Some(scene) = s.sessions.get(&id) else {
+            return s.set_err(format!("invalid session id {id}"));
+        };
+        match scene.features(part_opt.as_deref()) {
+            Ok((name, feats)) => {
+                let text = feats.summary(name, scene.unit);
+                let payload = json!({
+                    "part": name,
+                    "unit": scene.unit.symbol(),
+                    "text": text,
+                    "features": feats,
+                })
+                .to_string();
+                s.set_ok_str(payload)
+            }
+            Err(e) => s.set_err(e.to_string()),
+        }
+    })
+}

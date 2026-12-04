@@ -38,6 +38,7 @@ flowchart LR
 
 | If you want to... | Start here |
 | --- | --- |
+| Let a coding agent install and verify Forma for you | [Agent-driven setup runbook (`docs/agent-setup.md`)](agent-setup.md) |
 | Build and verify your first 3D part from scratch | [Tutorial: Build your first watertight part](tutorials/first-part.md) |
 | Connect Claude Code, Cursor, Codex, ChatGPT VM, or a local LLM | [How to connect AI agents (MCP, CLI, GBNF, and Sandboxes)](how-to/connect-ai-agents.md) |
 | Embed `forma-3d` in Node.js, Cloudflare Workers, Edge, or browsers | [How to embed forma-3d in JS, Edge, and Browsers](how-to/embed-wasm-js.md) |
@@ -53,6 +54,7 @@ flowchart LR
 
 These root files are packaged inside the `forma-3d` npm tarball and tuned for coding agents:
 
+- [`docs/agent-setup.md`](agent-setup.md): Self-contained interactive setup runbook for coding agents (with truncation guard and per-step checks).
 - [`SKILL.md`](../SKILL.md): Drop-in agent skill with five smoke-tested `Forma-Pipe` recipes.
 - [`AGENTS.md`](../AGENTS.md): Compact agent workflow rules and CLI/MCP invocation guide.
 - [`llms.txt`](../llms.txt): Self-contained machine-readable language cheat sheet and repository index.

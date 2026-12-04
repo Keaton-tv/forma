@@ -349,6 +349,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
+        "features" | "facts" => 1,
         "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" => 1,
         "undo" => 0,
         "box" => 3,
@@ -408,7 +409,7 @@ fn check_positional_count(n: usize, max: Option<usize>, allowed_kw: Option<&[&st
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
-    "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "sqrt", "sin",
+    "bspline", "clearance", "section", "features", "facts", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
 ];
 
@@ -479,6 +480,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
         "section" => &["part", "p", "z"],
+        "features" | "facts" => &["part", "p"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
         "units" | "unit" => &["name", "unit"],
         "undo" => &[],
@@ -1355,6 +1357,30 @@ impl<'a> Parser<'a> {
                 let rep = forma_core::spatial::section_z(&m, z);
                 self.scene.push_note(rep.summary(part_name));
                 return Ok(Val::Num(rep.area));
+            }
+            "features" | "facts" => {
+                let (val, part_name) = if let Some(v) = pos.first() {
+                    (v, arg_names.pos.first().and_then(|o| o.as_deref()))
+                } else if let Some(v) = kw.get("part") {
+                    (v, arg_names.kw.get("part").map(String::as_str))
+                } else if let Some(v) = kw.get("p") {
+                    (v, arg_names.kw.get("p").map(String::as_str))
+                } else {
+                    return Err(format!("{ctx}: missing part"));
+                };
+                if let Some(name) = part_name {
+                    if let Ok((_, rep)) = self.scene.features(Some(name)) {
+                        let count = (rep.planes.len() + rep.cylinders.len()) as f64;
+                        let summary = rep.summary(name, self.scene.unit);
+                        self.scene.push_note(summary);
+                        return Ok(Val::Num(count));
+                    }
+                }
+                let m = val.as_mesh(&ctx)?;
+                let rep = forma_core::features::extract_features(&m);
+                let count = (rep.planes.len() + rep.cylinders.len()) as f64;
+                self.scene.push_note(rep.summary(part_name.unwrap_or("part"), self.scene.unit));
+                return Ok(Val::Num(count));
             }
             "checkpoint" => {
                 let tag = pos.first().or_else(|| kw.get("name")).or_else(|| kw.get("tag")).ok_or(format!("{ctx}: missing tag"))?.as_str(&ctx)?;

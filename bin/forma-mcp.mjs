@@ -38,10 +38,11 @@ function buildToolsSchema(specPipe) {
     },
     {
       name: "inspect",
-      description: "Invariants, lint, or topic spec.",
+      description: "Invariants, part features, lint, or topic spec.",
       inputSchema: {
         type: "object",
         properties: {
+          part: { type: "string" },
           topic: {
             type: "string",
             enum: ["deform", "curves", "uv", "remesh", "scene"],
@@ -240,7 +241,10 @@ async function handleToolCall(engine, session, name, args) {
         return [false, session.lint().text, []];
       }
       if (typeof args?.part === "string" && args.part.trim().length > 0) {
-        return [false, session.inspectPart(args.part.trim()), []];
+        const partName = args.part.trim();
+        const obsText = session.inspectPart(partName);
+        const featText = session.features(partName).text;
+        return [false, `${obsText}\n${featText}`, []];
       }
       const obs = session.inspect();
       return [false, obs.text, []];

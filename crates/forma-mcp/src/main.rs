@@ -90,10 +90,11 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Invariants, lint, or topic spec.",
+            "description": "Invariants, part features, lint, or topic spec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "part": { "type": "string" },
                     "topic": {
                         "type": "string",
                         "enum": ["deform", "curves", "uv", "remesh", "scene"],
@@ -358,7 +359,13 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                 .filter(|s| !s.is_empty())
             {
                 match scene.observe_part(part) {
-                    Ok(text) => ToolCallResult::ok(text),
+                    Ok(mut text) => {
+                        if let Ok((name, feats)) = scene.features(Some(part)) {
+                            text.push('\n');
+                            text.push_str(&feats.summary(name, scene.unit));
+                        }
+                        ToolCallResult::ok(text)
+                    }
                     Err(e) => ToolCallResult::err(format!("ERR: {e}")),
                 }
             } else {
@@ -674,6 +681,13 @@ mod tests {
         let insp = handle_tool_call(&mut scene, "inspect", &json!({ "topic": "   " }));
         assert!(!insp.is_error, "{}", insp.text);
         assert!(insp.text.contains("parts=1"), "{}", insp.text);
+
+        // inspect(part="a") compiles and returns compact geometric facts.
+        let feats = handle_tool_call(&mut scene, "inspect", &json!({ "part": "a" }));
+        assert!(!feats.is_error, "{}", feats.text);
+        assert!(feats.text.contains("features(a):"), "{}", feats.text);
+        assert!(feats.text.contains("planes(6):"), "{}", feats.text);
+        assert!(feats.text.contains("sym=XYZ"), "{}", feats.text);
 
         // Unknown tool lists valid tool names.
         let bad = handle_tool_call(&mut scene, "nope", &json!({}));

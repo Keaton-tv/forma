@@ -4,10 +4,11 @@
 //!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
 //!   forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
 //!   forma draw [--scene] --out blueprint.svg [file|-]
+//!   forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
 
-use forma_core::{LintOptions, Scene, Unit};
+use forma_core::{LintOptions, MeshInvariants, Scene, Unit};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ fn print_help() {
            forma lint [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--raw-box] [--json] [file|-]\n\
            forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
            forma draw [--scene] --out blueprint.svg [file|-]\n\
+           forma inspect [--unit m|cm|mm|um|in|ft] [--yup|--no-yup] [--json] <file.(glb|obj|stl)>\n\
            forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
            forma version | --version | -V\n\
            forma --help\n\
@@ -113,6 +115,99 @@ fn main() {
                         Dialect::Compact => SPEC_COMPACT,
                     }
                 );
+            }
+            return;
+        }
+        "inspect" => {
+            let mut unit = Unit::default();
+            let mut as_json = false;
+            let mut yup: Option<bool> = None;
+            let mut mesh_file: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--unit" | "-u" => {
+                        if i + 1 >= args.len() {
+                            eprintln!("ERR: --unit requires value (m|cm|mm|um|in|ft)");
+                            process::exit(2);
+                        }
+                        unit = Unit::parse(&args[i + 1]).unwrap_or_else(|e| {
+                            eprintln!("ERR: {e}");
+                            process::exit(2);
+                        });
+                        i += 2;
+                    }
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
+                    }
+                    "--yup" => {
+                        yup = Some(true);
+                        i += 1;
+                    }
+                    "--no-yup" => {
+                        yup = Some(false);
+                        i += 1;
+                    }
+                    arg if arg.starts_with('-') => {
+                        eprintln!("ERR: unknown flag '{arg}' for `forma inspect`. Run `forma --help`.");
+                        process::exit(2);
+                    }
+                    arg if mesh_file.is_none() => {
+                        mesh_file = Some(arg.to_string());
+                        i += 1;
+                    }
+                    arg => {
+                        eprintln!("ERR: unexpected extra argument '{arg}' for `forma inspect`");
+                        process::exit(2);
+                    }
+                }
+            }
+            let Some(path_str) = mesh_file else {
+                eprintln!("ERR: `forma inspect` requires a mesh file (.glb, .obj, or .stl)");
+                process::exit(2);
+            };
+            let path = PathBuf::from(&path_str);
+            let t0 = std::time::Instant::now();
+            match forma_core::import::import_mesh_with_opts(&path, yup) {
+                Ok(mesh) => {
+                    let inv = MeshInvariants::compute(&mesh);
+                    let feats = forma_core::features::extract_features(&mesh);
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("mesh");
+                    let text = format!(
+                        "OK [{ms:.2}ms]\n{}\n{}",
+                        inv.summary_line(name),
+                        feats.summary(name, unit)
+                    );
+                    if as_json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "ok": true,
+                                "elapsed_ms": ms,
+                                "part": name,
+                                "unit": unit.symbol(),
+                                "invariants": inv,
+                                "features": feats,
+                                "text": text,
+                            })
+                        );
+                    } else {
+                        println!("{text}");
+                    }
+                }
+                Err(e) => {
+                    if as_json {
+                        println!("{}", serde_json::json!({ "ok": false, "error": e }));
+                    } else {
+                        eprintln!("ERR: {e}");
+                    }
+                    process::exit(1);
+                }
             }
             return;
         }

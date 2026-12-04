@@ -3,6 +3,7 @@
 
 use crate::boolean::{boolean_op, BoolOp, OverlapCheck};
 use crate::export::export_mesh_with_unit;
+use crate::features::{extract_features, MeshFeatures};
 use crate::invariants::MeshInvariants;
 use crate::math::Vec3;
 use crate::mesh::PolyMesh;
@@ -38,6 +39,7 @@ struct CachedPart {
     inv: MeshInvariants,
     overlap: OnceLock<OverlapCheck>,
     self_ix: OnceLock<OverlapCheck>,
+    features: OnceLock<MeshFeatures>,
 }
 
 impl CachedPart {
@@ -60,7 +62,12 @@ impl CachedPart {
             inv,
             overlap: overlap_cell,
             self_ix: self_ix_cell,
+            features: OnceLock::new(),
         }
+    }
+
+    fn features(&self) -> &MeshFeatures {
+        self.features.get_or_init(|| extract_features(&self.mesh))
     }
 
     fn overlap_check(&self) -> OverlapCheck {
@@ -305,6 +312,21 @@ impl Scene {
     pub fn section_z(&self, part: &str, z: f64) -> Result<crate::spatial::SectionReport, SceneError> {
         let m = self.get_part(part)?;
         Ok(crate::spatial::section_z(m, z))
+    }
+
+    /// Return lazily compiled, cached geometric features for a named part (or the latest part if `None`).
+    pub fn features(&self, part: Option<&str>) -> Result<(&str, &MeshFeatures), SceneError> {
+        let target = match part {
+            Some(name) if !name.is_empty() => name,
+            _ => self
+                .last_part_name()
+                .ok_or(SceneError::EmptyScene)?,
+        };
+        let (key, entry) = self
+            .parts
+            .get_key_value(target)
+            .ok_or_else(|| SceneError::UnknownPart(target.to_string(), self.part_list_str()))?;
+        Ok((key.as_str(), entry.features()))
     }
 
     pub fn render_preview(&self, path: &Path, part_opt: Option<&str>, size: usize) -> Result<(), SceneError> {

@@ -69,6 +69,12 @@ impl MeshInvariants {
             bb.include(v);
         }
 
+        let vol_origin = if bb.is_valid() && bb.center().is_finite() {
+            bb.center()
+        } else {
+            Vec3::ZERO
+        };
+
         // Single-pass half-edge collection, face area/tri count, and signed volume!
         let mut half_edges: Vec<(u32, u32, u32, i8)> = Vec::with_capacity(faces * 4);
         let mut corner_count: Vec<u32> = vec![0; verts];
@@ -96,15 +102,21 @@ impl MeshInvariants {
                     let v1 = mesh.verts[fv[1]];
                     let v2 = mesh.verts[fv[2]];
                     area_vec = (v1 - v0).cross(v2 - v0);
-                    vol6 += v0.dot(v1.cross(v2));
+                    let a = v0 - vol_origin;
+                    let b = v1 - vol_origin;
+                    let c = v2 - vol_origin;
+                    vol6 += a.dot(b.cross(c));
                 } else {
                     for k in 1..(n - 1) {
                         let e1 = mesh.verts[fv[k]] - v0;
                         let e2 = mesh.verts[fv[k + 1]] - v0;
                         area_vec = area_vec + e1.cross(e2);
                     }
-                    for [a, b, c] in mesh.triangulate_face(fi) {
-                        vol6 += mesh.verts[a].dot(mesh.verts[b].cross(mesh.verts[c]));
+                    for [ia, ib, ic] in mesh.triangulate_face(fi) {
+                        let a = mesh.verts[ia] - vol_origin;
+                        let b = mesh.verts[ib] - vol_origin;
+                        let c = mesh.verts[ic] - vol_origin;
+                        vol6 += a.dot(b.cross(c));
                     }
                 }
                 let f_area = 0.5 * area_vec.len();

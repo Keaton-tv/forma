@@ -72,7 +72,7 @@ Ops (| or op(m,...); add/cut take at=):
 add(b,at=) cut(b,at=) intersect(b) mirror(x|y|z) array(n,step) radial(n,r=,axis=z) shell(t,open_top=true) subsurf(levels=1,crease=false)
 bevel(edges,w,segs=1) [vertical|top_rim|bottom_rim|outer_rim|sharp|all] extrude(faces,d) inset(faces,amt,depth=0) [top|bottom|sides|all]
 move(x,y,z) rot(rx,ry,rz) scale(sx,sy,sz) align(x|y|z,min|center|max,val) on(base) align_z0(z)
-mat(name,color=(r,g,b),metallic=,roughness=) color(r,g,b) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z)
+mat(name,color=(r,g,b),metallic=,roughness=) color(r,g,b) units("mm") [m|cm|mm|um|in|ft] clearance(a,b) section(part,z) features(part)
 Topics: deform|curves|uv|remesh|scene"#;
 
 /// Progressive on-demand domain specs (loaded only when requested).
@@ -102,7 +102,8 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
             "Forma-Pipe // Remesh, Bisect & Import:\n\
              - `remesh(voxel_size=0.0)` — Surface Nets voxel remesh (0 = auto diag/28; heals dirty/multi-shell meshes to watertight)\n\
              - `bisect(normal=(0,0,1), offset=0.0, clear_inner=false)` — exact watertight half-space plane cut + planar cap\n\
-             - `load(\"path.glb|obj|stl\")` — import external 3D asset (or uploaded key in forma-server)"
+             - `load(\"path.glb|obj|stl\")` — import external 3D asset (or uploaded key in forma-server)\n\
+             - `features(part)` — compile & cache compact CAD facts (planes, bores/bosses, symmetry, wall thickness)"
         ),
         "scene" => Ok(
             "Forma-Pipe // Multi-Object Scene Graph & Previews:\n\
@@ -228,5 +229,26 @@ mod tests {
         let p = s.get_part("p").unwrap();
         let bb = p.aabb();
         assert!(bb.max.y > 0.35, "expected X-axis curve warp to displace in Y, got bbox={bb:?}");
+    }
+
+    #[test]
+    fn test_features_query_in_pipe() {
+        let mut s = Scene::new();
+        s.strict_manifold = true;
+        let obs = eval_script(
+            &mut s,
+            Dialect::Pipe,
+            "units(\"mm\")\n\
+             plate = box(40, 20, 4) | cut(cyl(5, 10))\n\
+             n = features(plate)\n",
+        )
+        .unwrap();
+        assert!(obs.ok, "{}", obs.text);
+        assert!(obs.text.contains("features(plate):"), "{}", obs.text);
+        assert!(obs.text.contains("planes(6):"), "{}", obs.text);
+        assert!(obs.text.contains("cylinders(1):"), "{}", obs.text);
+        assert!(obs.text.contains("bore axis=+z r=5.000"), "{}", obs.text);
+        assert!(obs.text.contains("unit=mm"), "{}", obs.text);
+        assert_eq!(s.get_scalar("n"), Some(7.0));
     }
 }
