@@ -7,7 +7,7 @@
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
 
-use forma_core::{LintOptions, Scene, Unit};
+use forma_core::{LintOptions, Scene, ScoreOptions, Unit};
 use forma_lang::{
     eval_script, is_invariant_violation_err, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE,
     SPEC_PIPE_GBNF,
@@ -23,9 +23,10 @@ fn print_help() {
         "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
+           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--critique] [--raw-box] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--sockets sockets.json] [--bundle DIR] [--lods 0.5,0.25|none] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso|cam:az,el] [--ref concept.(png|jpg)] [--diff diff.png] [--sweep] [--bg-tol 32] [--center] [--draw blueprint.svg] [file|-]\n\
+           forma score --ref concept.(png|jpg) [--view iso|auto|cam:az,el] [--sweep] [--diff diff.png] [--bg-tol 32] [--center] [--part NAME] [--json] [--strict|--no-strict] [file|-]\n\
            forma lint [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--no-fs] [--allow-import-dir DIR] [--raw-box] [--json] [file|-]\n\
-           forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
+           forma render [--scene] [--no-fs] [--allow-import-dir DIR] [--size 512] [--view quad|front|back|right|left|top|iso|cam:az,el] --out preview.png [file|-]\n\
            forma draw [--scene] [--no-fs] [--allow-import-dir DIR] --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
            forma version | --version | -V\n\
@@ -119,13 +120,14 @@ fn main() {
             }
             return;
         }
-        "eval" | "lint" | "render" | "draw" => {}
+        "eval" | "score" | "lint" | "render" | "draw" => {}
         other => {
             eprintln!("ERR: unknown subcommand '{other}'. Run `forma --help`.");
             process::exit(2);
         }
     }
 
+    let is_score_cmd = args[0] == "score";
     let is_lint_cmd = args[0] == "lint";
     let is_render_cmd = args[0] == "render";
     let is_draw_cmd = args[0] == "draw";
@@ -137,12 +139,21 @@ fn main() {
     let mut critique = is_lint_cmd;
     let mut include_raw_box = false;
     let mut as_json = false;
-    let mut export_scene = false;
+    let mut export_scene = is_score_cmd;
     let mut out_path: Option<PathBuf> = None;
+    let mut sockets_path: Option<PathBuf> = None;
+    let mut bundle_dir: Option<PathBuf> = None;
+    let mut lod_ratios: Vec<f64> = vec![0.5, 0.25];
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
-    let mut render_view: String = "quad".into();
+    let mut render_view: String = if is_score_cmd { "iso".into() } else { "quad".into() };
+    let mut ref_path: Option<PathBuf> = None;
+    let mut diff_path: Option<PathBuf> = None;
+    let mut score_sweep = false;
+    let mut bg_tol: f32 = 32.0;
+    let mut align_bottom = true;
+    let mut score_part: Option<String> = None;
     let mut in_file: Option<String> = None;
 
     let mut i = 1;
@@ -192,6 +203,43 @@ fn main() {
                 render_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--sockets" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --sockets requires JSON path");
+                    process::exit(2);
+                }
+                sockets_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--bundle" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --bundle requires output directory");
+                    process::exit(2);
+                }
+                bundle_dir = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--lods" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --lods requires comma-separated ratios (e.g. 0.5,0.25) or 'none'");
+                    process::exit(2);
+                }
+                let raw = args[i + 1].trim();
+                if raw.eq_ignore_ascii_case("none") || raw.is_empty() {
+                    lod_ratios.clear();
+                } else {
+                    lod_ratios = raw
+                        .split(',')
+                        .map(|s| {
+                            s.trim().parse::<f64>().unwrap_or_else(|_| {
+                                eprintln!("ERR: invalid LOD ratio '{s}' in --lods");
+                                process::exit(2);
+                            })
+                        })
+                        .collect();
+                }
+                i += 2;
+            }
             "--draw" => {
                 if i + 1 >= args.len() {
                     eprintln!("ERR: --draw requires SVG path");
@@ -213,10 +261,54 @@ fn main() {
             }
             "--view" => {
                 if i + 1 >= args.len() {
-                    eprintln!("ERR: --view requires value (quad|front|back|right|left|top|iso)");
+                    eprintln!("ERR: --view requires value (quad|front|back|right|left|top|iso|auto|cam:az,el)");
                     process::exit(2);
                 }
                 render_view = args[i + 1].clone();
+                i += 2;
+            }
+            "--ref" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --ref requires reference PNG or JPEG path");
+                    process::exit(2);
+                }
+                ref_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--diff" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --diff requires output PNG path");
+                    process::exit(2);
+                }
+                diff_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--sweep" => {
+                score_sweep = true;
+                i += 1;
+            }
+            "--bg-tol" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --bg-tol requires numeric tolerance");
+                    process::exit(2);
+                }
+                bg_tol = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --bg-tol '{}': expected number", args[i + 1]);
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--center" => {
+                align_bottom = false;
+                i += 1;
+            }
+            "--part" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --part requires part name");
+                    process::exit(2);
+                }
+                score_part = Some(args[i + 1].clone());
+                export_scene = false;
                 i += 2;
             }
             "--strict" => {
@@ -278,6 +370,10 @@ fn main() {
         eprintln!("ERR: `forma draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
+    if is_score_cmd && ref_path.is_none() {
+        eprintln!("ERR: `forma score` requires `--ref concept.(png|jpg)`");
+        process::exit(2);
+    }
 
     let src = match in_file.as_deref() {
         None | Some("-") => {
@@ -318,6 +414,23 @@ fn main() {
                     process::exit(1);
                 }
             }
+            if let Some(ref spath) = sockets_path {
+                if let Err(e) = scene.export_sockets_json(spath) {
+                    eprintln!("ERR: sockets export failed: {e}");
+                    process::exit(1);
+                }
+            }
+            let bundle_report = if let Some(ref bdir) = bundle_dir {
+                match scene.export_bundle(bdir, &lod_ratios, render_size) {
+                    Ok(rep) => Some(rep),
+                    Err(e) => {
+                        eprintln!("ERR: bundle export failed: {e}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
             if let Some(ref png) = render_path {
                 let res = if export_scene {
                     scene.render_preview_scene_view(png, render_size, &render_view)
@@ -340,6 +453,36 @@ fn main() {
                     process::exit(1);
                 }
             }
+            let score_report = if let Some(ref rpath) = ref_path {
+                let score_view = if render_view.eq_ignore_ascii_case("quad") {
+                    "iso".to_string()
+                } else {
+                    render_view.clone()
+                };
+                let opts = ScoreOptions {
+                    view: score_view,
+                    sweep: score_sweep,
+                    bg_tolerance: bg_tol,
+                    align_bottom,
+                    diff_out: diff_path.clone(),
+                };
+                let res = if let Some(ref p) = score_part {
+                    scene.score_against_ref(rpath, Some(p.as_str()), &opts)
+                } else if export_scene {
+                    scene.score_scene_against_ref(rpath, &opts)
+                } else {
+                    scene.score_against_ref(rpath, None, &opts)
+                };
+                match res {
+                    Ok(rep) => Some(rep),
+                    Err(e) => {
+                        eprintln!("ERR: score failed: {e}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
             let lint_report = if critique {
                 let mut opts = LintOptions::default();
                 opts.include_raw_box = include_raw_box;
@@ -347,7 +490,14 @@ fn main() {
             } else {
                 None
             };
-            if is_lint_cmd {
+            if is_score_cmd {
+                let rep = score_report.unwrap();
+                if as_json {
+                    println!("{}", serde_json::to_string(&rep).unwrap());
+                } else {
+                    println!("{}", rep.text);
+                }
+            } else if is_lint_cmd {
                 let rep = lint_report.unwrap();
                 if as_json {
                     println!("{}", serde_json::to_string(&rep).unwrap());
@@ -355,21 +505,31 @@ fn main() {
                     println!("{}", rep.full_text());
                 }
             } else if as_json {
-                if let Some(rep) = lint_report {
-                    let mut val = serde_json::to_value(&obs).unwrap();
-                    if let Some(obj) = val.as_object_mut() {
+                let mut val = serde_json::to_value(&obs).unwrap();
+                if let Some(obj) = val.as_object_mut() {
+                    if let Some(rep) = lint_report {
                         obj.insert("lint".into(), serde_json::to_value(&rep).unwrap());
                     }
-                    println!("{}", val);
-                } else {
-                    println!("{}", serde_json::to_string(&obs).unwrap());
+                    if let Some(srep) = score_report {
+                        obj.insert("score".into(), serde_json::to_value(&srep).unwrap());
+                    }
+                    if let Some(brep) = bundle_report {
+                        obj.insert("bundle".into(), serde_json::to_value(&brep).unwrap());
+                    }
                 }
+                println!("{}", val);
             } else {
                 println!("{}", obs.text);
                 if let Some(rep) = lint_report {
                     if let Some(crit) = rep.critique_text() {
                         println!("{crit}");
                     }
+                }
+                if let Some(srep) = score_report {
+                    println!("{}", srep.text);
+                }
+                if let Some(brep) = bundle_report {
+                    println!("{}", brep.text);
                 }
             }
             if strict && !obs.ok {

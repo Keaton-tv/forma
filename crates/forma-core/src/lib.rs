@@ -11,6 +11,7 @@
 //! - A scene-level model length unit (default metre) that unit-aware exporters (3MF, STEP, GLB) honour
 
 pub mod boolean;
+pub mod bundle;
 pub mod curves;
 pub mod deform;
 pub mod export;
@@ -23,15 +24,22 @@ pub mod primitives;
 pub mod remesh;
 pub mod render;
 pub mod scene;
+#[cfg(feature = "ref-images")]
+pub mod score;
 pub mod selector;
 pub mod spatial;
 pub mod units;
 pub mod uv;
 pub mod uv_policy;
 
+pub use bundle::{
+    BoundsManifest, BundleManifest, BundleReport, ExportedSocket, LodManifestEntry, SocketsFile,
+};
 pub use invariants::{LintFinding, LintOptions, LintReport, LintSeverity, MeshInvariants};
 pub use mesh::{Face, LineageId, Material, PolyMesh};
-pub use scene::{Observation, Scene, SceneError};
+pub use scene::{Observation, Scene, SceneError, SocketDef};
+#[cfg(feature = "ref-images")]
+pub use score::{BandMetric, GridCellMetric, ScoreOptions, ScoreReport};
 pub use selector::{EdgeSelector, FaceSelector};
 pub use spatial::{ClearanceReport, ContactKind, PartContact, SectionReport};
 pub use units::Unit;

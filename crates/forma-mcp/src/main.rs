@@ -6,7 +6,7 @@
 //!   3. `tx`      — Copy-on-write snapshot control (`checkpoint`, `rollback`, `undo`, `reset`)
 //!   4. `export`  — Export `.glb`, `.step`, `.3mf`, `.stl`, `.obj`, `.svg`, `.blend` (via Blender bridge), or 4-view `.png`
 
-use forma_core::{Scene, SceneError};
+use forma_core::{Scene, SceneError, ScoreOptions};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_PIPE};
 use serde_json::{json, Value};
 use std::fs::OpenOptions;
@@ -90,7 +90,7 @@ fn tools_schema() -> Value {
         },
         {
             "name": "inspect",
-            "description": "Invariants, lint, or topic spec.",
+            "description": "Invariants, lint, ref-image score, or topic spec.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -100,7 +100,12 @@ fn tools_schema() -> Value {
                         "description": "Spec topic."
                     },
                     "part": { "type": "string" },
-                    "lint": { "type": "boolean" }
+                    "lint": { "type": "boolean" },
+                    "ref_image": { "type": "string" },
+                    "diff_out": { "type": "string" },
+                    "sweep": { "type": "boolean" },
+                    "view": { "type": "string" },
+                    "bg_tol": { "type": "number" }
                 }
             }
         },
@@ -118,16 +123,18 @@ fn tools_schema() -> Value {
         },
         {
             "name": "export",
-            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png.",
+            "description": "Export .glb/.step/.3mf/.stl/.obj/.svg/.blend/.png/.json or Unreal bundle.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
                     "paths": { "type": "array", "items": { "type": "string" } },
+                    "bundle": { "type": "string" },
+                    "lods": { "type": "array", "items": { "type": "number" } },
                     "part": { "type": "string" },
                     "scene": { "type": "boolean", "description": "All parts." },
                     "size": { "type": "integer", "description": "PNG px." },
-                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso" }
+                    "view": { "type": "string", "description": "quad|front|back|right|left|top|iso|cam:az,el" }
                 }
             }
         }
@@ -211,6 +218,17 @@ fn export_single_path(
         .and_then(|s| s.to_str())
         .map(|s| s.to_lowercase())
         .unwrap_or_default();
+
+    if ext == "json" {
+        let byte_len = scene
+            .export_sockets_json(&path)
+            .map_err(|e| format!("ERR: {e}"))?;
+        let msg = format!(
+            "OK exported sockets '{p}' ({byte_len} bytes, sockets={})",
+            scene.sockets().len()
+        );
+        return Ok((msg, None));
+    }
 
     if is_scene {
         if ext == "png" {
@@ -348,6 +366,55 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
                     Ok(s) => ToolCallResult::ok(s),
                     Err(e) => ToolCallResult::err(format!("ERR: {e}")),
                 }
+            } else if let Some(ref_img) = args
+                .get("ref_image")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let view = args
+                    .get("view")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("iso");
+                let sweep = args.get("sweep").and_then(|v| v.as_bool()).unwrap_or(false);
+                let bg_tol = args.get("bg_tol").and_then(|v| v.as_f64()).unwrap_or(32.0) as f32;
+                let diff_out = args
+                    .get("diff_out")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let opts = ScoreOptions {
+                    view: view.to_string(),
+                    sweep,
+                    bg_tolerance: bg_tol,
+                    align_bottom: true,
+                    diff_out: diff_out.clone(),
+                };
+                let part = args
+                    .get("part")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let res = if let Some(p) = part {
+                    scene.score_against_ref(Path::new(ref_img), Some(p), &opts)
+                } else {
+                    scene.score_scene_against_ref(Path::new(ref_img), &opts)
+                };
+                match res {
+                    Ok(rep) => {
+                        let mut pngs = Vec::new();
+                        if let Some(ref dp) = diff_out {
+                            if let Ok(bytes) = std::fs::read(dp) {
+                                pngs.push(bytes);
+                            }
+                        }
+                        ToolCallResult::ok_with_pngs(rep.text, pngs)
+                    }
+                    Err(e) => ToolCallResult::err(format!("ERR: {e}")),
+                }
             } else if args.get("lint").and_then(|v| v.as_bool()).unwrap_or(false) {
                 let rep = scene.lint(forma_core::LintOptions::default());
                 ToolCallResult::ok(rep.full_text())
@@ -406,6 +473,32 @@ fn handle_tool_call(scene: &mut Scene, name: &str, args: &Value) -> ToolCallResu
             }
         }
         "export" => {
+            if let Some(bundle_dir) = args
+                .get("bundle")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let size = args.get("size").and_then(|v| v.as_u64()).unwrap_or(512) as usize;
+                let lods: Vec<f64> = if let Some(arr) = args.get("lods").and_then(|v| v.as_array()) {
+                    arr.iter().filter_map(|v| v.as_f64()).collect()
+                } else {
+                    vec![0.5, 0.25]
+                };
+                let dir_path = PathBuf::from(bundle_dir);
+                return match scene.export_bundle(&dir_path, &lods, size) {
+                    Ok(rep) => {
+                        scene.mark_rendered();
+                        scene.mark_exported();
+                        let mut pngs = Vec::new();
+                        if let Ok(bytes) = std::fs::read(dir_path.join("preview_iso.png")) {
+                            pngs.push(bytes);
+                        }
+                        ToolCallResult::ok_with_pngs(rep.text, pngs)
+                    }
+                    Err(e) => ToolCallResult::err(format!("ERR: {e}")),
+                };
+            }
             let paths = match collect_export_paths(args) {
                 Ok(p) => p,
                 Err(e) => return ToolCallResult::err(e),
@@ -1178,5 +1271,63 @@ p4 = cyl(0.5, 1, at=(12, 0, 0))";
         assert!(!bad.is_error, "{}", bad.text);
         assert!(bad.text.contains("PART_INTERSECTION"), "{}", bad.text);
         assert!(bad.text.contains("GRAZING_GAP"), "{}", bad.text);
+    }
+
+    #[test]
+    fn mcp_sockets_score_and_bundle_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!("forma-mcp-df-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut scene = Scene::new();
+        let ev = handle_tool_call(
+            &mut scene,
+            "eval",
+            &json!({
+                "code": "body = cyl(1.2, 2.0, segs=24, z0=0)\ntop = sphere(0.9, at=(0, 0, 2.2))\nsocket(\"Port_IN\", at=(0, -1.2, 0.4), rot=(0, 0, 180))"
+            }),
+        );
+        assert!(!ev.is_error, "{}", ev.text);
+        assert!(ev.text.contains("sockets(1): Port_IN"), "{}", ev.text);
+
+        let ref_png = tmp_dir.join("ref.png");
+        let diff_png = tmp_dir.join("diff.png");
+        let exp_ref = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "path": ref_png.to_str().unwrap(), "scene": true, "size": 256, "view": "cam:35,28" }),
+        );
+        assert!(!exp_ref.is_error, "{}", exp_ref.text);
+
+        let scored = handle_tool_call(
+            &mut scene,
+            "inspect",
+            &json!({
+                "ref_image": ref_png.to_str().unwrap(),
+                "diff_out": diff_png.to_str().unwrap(),
+                "sweep": true
+            }),
+        );
+        let (content, is_err) = tool_call_content(scored);
+        assert!(!is_err, "{content:?}");
+        assert!(content[0]["text"].as_str().unwrap().contains("SCORE "));
+        assert_eq!(content.len(), 2, "expected inline diff PNG block");
+
+        let bundle_dir = tmp_dir.join("bundle");
+        let bundled = handle_tool_call(
+            &mut scene,
+            "export",
+            &json!({ "bundle": bundle_dir.to_str().unwrap(), "size": 128 }),
+        );
+        let (bcontent, bis_err) = tool_call_content(bundled);
+        assert!(!bis_err, "{bcontent:?}");
+        assert!(bundle_dir.join("LOD0.glb").exists());
+        assert!(bundle_dir.join("LOD1.glb").exists());
+        assert!(bundle_dir.join("LOD2.glb").exists());
+        assert!(bundle_dir.join("sockets.json").exists());
+        assert!(bundle_dir.join("manifest.json").exists());
+        assert_eq!(bcontent.len(), 2, "expected inline preview_iso PNG block");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

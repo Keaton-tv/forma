@@ -4,8 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+ref-images = ["dep:png", "dep:jpeg-decoder"]
+
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 smallvec = { version = "1.16", features = ["serde"] }
+png = { version = "0.17", optional = true }
+jpeg-decoder = { version = "0.3", optional = true }

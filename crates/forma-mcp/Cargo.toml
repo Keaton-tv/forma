@@ -9,6 +9,6 @@ name = "forma-mcp"
 path = "src/main.rs"
 
 [dependencies]
-forma-core = { path = "../forma-core" }
+forma-core = { path = "../forma-core", features = ["ref-images"] }
 forma-lang = { path = "../forma-lang" }
 serde_json = "1.0"

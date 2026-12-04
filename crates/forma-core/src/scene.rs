@@ -83,10 +83,18 @@ impl CachedPart {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SocketDef {
+    pub name: String,
+    pub position: [f64; 3],
+    pub rotation_deg: [f64; 3],
+}
+
 #[derive(Debug, Clone)]
 struct SceneSnapshot {
     parts: BTreeMap<String, Arc<CachedPart>>,
     scalars: BTreeMap<String, f64>,
+    sockets: BTreeMap<String, SocketDef>,
     last_modified: Option<String>,
     op_counter: u32,
     unit: Unit,
@@ -116,6 +124,7 @@ pub struct Observation {
 pub struct Scene {
     parts: BTreeMap<String, Arc<CachedPart>>,
     scalars: BTreeMap<String, f64>,
+    sockets: BTreeMap<String, SocketDef>,
     last_modified: Option<String>,
     snapshots: BTreeMap<String, SceneSnapshot>,
     undo_stack: Vec<SceneSnapshot>,
@@ -146,6 +155,7 @@ impl Scene {
         Self {
             parts: BTreeMap::new(),
             scalars: BTreeMap::new(),
+            sockets: BTreeMap::new(),
             last_modified: None,
             snapshots: BTreeMap::new(),
             undo_stack: Vec::new(),
@@ -239,6 +249,78 @@ impl Scene {
     /// Remove all persisted scalar variables from the scene.
     pub fn clear_scalars(&mut self) {
         self.scalars.clear();
+    }
+
+    pub fn add_socket(
+        &mut self,
+        name: impl Into<String>,
+        position: Vec3,
+        rotation_deg: Vec3,
+    ) -> Result<(), SceneError> {
+        let name = name.into();
+        if name.trim().is_empty() {
+            return Err(SceneError::OpFailed("socket name cannot be empty".into()));
+        }
+        if !position.x.is_finite()
+            || !position.y.is_finite()
+            || !position.z.is_finite()
+            || !rotation_deg.x.is_finite()
+            || !rotation_deg.y.is_finite()
+            || !rotation_deg.z.is_finite()
+        {
+            return Err(SceneError::OpFailed(format!(
+                "socket '{name}' requires finite position and rotation"
+            )));
+        }
+        self.sockets.insert(
+            name.clone(),
+            SocketDef {
+                name,
+                position: [position.x, position.y, position.z],
+                rotation_deg: [rotation_deg.x, rotation_deg.y, rotation_deg.z],
+            },
+        );
+        self.revision += 1;
+        Ok(())
+    }
+
+    pub fn remove_socket(&mut self, name: &str) -> bool {
+        let removed = self.sockets.remove(name).is_some();
+        if removed {
+            self.revision += 1;
+        }
+        removed
+    }
+
+    pub fn sockets(&self) -> &BTreeMap<String, SocketDef> {
+        &self.sockets
+    }
+
+    pub(crate) fn part_entries(&self) -> Vec<(&str, &Arc<PolyMesh>, &MeshInvariants)> {
+        self.parts
+            .iter()
+            .map(|(n, e)| (n.as_str(), &e.mesh, &e.inv))
+            .collect()
+    }
+
+    pub fn sockets_json_string(&self) -> Result<String, SceneError> {
+        crate::bundle::sockets_json_string(self).map_err(SceneError::OpFailed)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn export_sockets_json(&self, path: &Path) -> Result<usize, SceneError> {
+        crate::bundle::export_sockets_json(self, path).map_err(SceneError::OpFailed)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn export_bundle(
+        &self,
+        dir: &Path,
+        lod_ratios: &[f64],
+        render_size: usize,
+    ) -> Result<crate::bundle::BundleReport, SceneError> {
+        crate::bundle::export_unreal_bundle(self, dir, lod_ratios, render_size)
+            .map_err(SceneError::OpFailed)
     }
 
     /// Attach an in-memory binary asset (e.g. `.glb`, `.obj`, `.stl`) for zero-disk `load("name")` in servers/WASM.
@@ -379,6 +461,27 @@ impl Scene {
         crate::render::render_view_png_bytes(&mesh, size, view).map_err(SceneError::OpFailed)
     }
 
+    #[cfg(feature = "ref-images")]
+    pub fn score_against_ref(
+        &self,
+        ref_path: &Path,
+        part_opt: Option<&str>,
+        opts: &crate::score::ScoreOptions,
+    ) -> Result<crate::score::ScoreReport, SceneError> {
+        let mesh = self.merged_mesh(part_opt)?;
+        crate::score::score_mesh_against_ref(&mesh, ref_path, opts).map_err(SceneError::OpFailed)
+    }
+
+    #[cfg(feature = "ref-images")]
+    pub fn score_scene_against_ref(
+        &self,
+        ref_path: &Path,
+        opts: &crate::score::ScoreOptions,
+    ) -> Result<crate::score::ScoreReport, SceneError> {
+        let mesh = self.merged_scene_mesh()?;
+        crate::score::score_mesh_against_ref(&mesh, ref_path, opts).map_err(SceneError::OpFailed)
+    }
+
     pub fn export_blueprint_svg(&self, path: &Path, part_opt: Option<&str>) -> Result<(), SceneError> {
         let mesh = self.merged_mesh(part_opt)?;
         let title = part_opt.or_else(|| self.last_part_name()).unwrap_or("forma_part");
@@ -481,6 +584,7 @@ impl Scene {
         SceneSnapshot {
             parts: self.parts.clone(),
             scalars: self.scalars.clone(),
+            sockets: self.sockets.clone(),
             last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
@@ -513,6 +617,7 @@ impl Scene {
     pub fn abort_transaction(&mut self, tx: SceneTransaction) {
         self.parts = tx.pre_snapshot.parts;
         self.scalars = tx.pre_snapshot.scalars;
+        self.sockets = tx.pre_snapshot.sockets;
         self.last_modified = tx.pre_snapshot.last_modified;
         self.op_counter = tx.pre_snapshot.op_counter;
         self.revision = tx.pre_revision;
@@ -554,6 +659,7 @@ impl Scene {
         self.push_undo();
         self.parts = snap.parts;
         self.scalars = snap.scalars;
+        self.sockets = snap.sockets;
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.revision += 1;
@@ -567,6 +673,7 @@ impl Scene {
         let snap = self.undo_stack.pop().ok_or(SceneError::NothingToUndo)?;
         self.parts = snap.parts;
         self.scalars = snap.scalars;
+        self.sockets = snap.sockets;
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.revision += 1;
@@ -1092,6 +1199,10 @@ impl Scene {
         }
         for note in &self.query_notes {
             lines.push(format!("query: {note}"));
+        }
+        if !self.sockets.is_empty() {
+            let names: Vec<&str> = self.sockets.keys().map(String::as_str).collect();
+            lines.push(format!("sockets({}): {}", names.len(), names.join(", ")));
         }
         if let Some(sync) = self.sync_status(true) {
             lines.push(sync);

@@ -275,157 +275,280 @@ fn project_view_bounds(verts: &[Vec3], cam: &OrthoCam) -> (f64, f64, f64, f64, f
 
 type ViewSpec<'a> = (&'a str, OrthoCam, (i32, i32, i32, i32));
 
+#[derive(Debug, Clone)]
+pub struct RenderedView {
+    pub width: usize,
+    pub height: usize,
+    pub rgb: Vec<u8>,
+    pub zbuf: Vec<f32>,
+}
+
+fn parse_cam_view(view: &str) -> Result<Option<(String, OrthoCam)>, String> {
+    let lower = view.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("cam:") else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+    if parts.len() != 2 {
+        return Err(format!(
+            "invalid cam view '{view}' (expected cam:<az_deg>,<el_deg>, e.g. cam:45,30)"
+        ));
+    }
+    let az_deg: f64 = parts[0]
+        .parse()
+        .map_err(|_| format!("invalid azimuth '{}' in '{view}'", parts[0]))?;
+    let el_deg: f64 = parts[1]
+        .parse()
+        .map_err(|_| format!("invalid elevation '{}' in '{view}'", parts[1]))?;
+    if !az_deg.is_finite() || !el_deg.is_finite() || !(-89.5..=89.5).contains(&el_deg) {
+        return Err(format!(
+            "cam angles out of range in '{view}' (elevation must be in [-89.5, 89.5])"
+        ));
+    }
+    let az = az_deg.to_radians();
+    let el = el_deg.to_radians();
+    let ce = el.cos();
+    let fwd = Vec3::new(-az.sin() * ce, az.cos() * ce, -el.sin());
+    let up = if el_deg.abs() > 89.0 { Vec3::Y } else { Vec3::Z };
+    Ok(Some((format!("CAM {az_deg:.0},{el_deg:.0}"), OrthoCam::from_dir(fwd, up))))
+}
+
+fn resolve_single_view(view: &str) -> Result<(String, OrthoCam), String> {
+    if let Some(custom) = parse_cam_view(view)? {
+        return Ok(custom);
+    }
+    match view.trim().to_ascii_lowercase().as_str() {
+        "front" | "f" => Ok(("FRONT".into(), OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z))),
+        "back" | "b" => Ok(("BACK".into(), OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z))),
+        "right" | "r" => Ok(("RIGHT".into(), OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z))),
+        "left" | "l" => Ok(("LEFT".into(), OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z))),
+        "top" | "t" => Ok(("TOP".into(), OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y))),
+        "iso" | "hero" => Ok(("ISO".into(), OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z))),
+        other => Err(format!(
+            "unknown render view '{other}' (expected quad|front|back|right|left|top|iso|cam:<az>,<el>)"
+        )),
+    }
+}
+
+pub struct PreparedRenderMesh {
+    verts: Vec<Vec3>,
+    tris: Vec<([usize; 3], Vec3, [f32; 3])>,
+    feature_edges: Vec<(usize, usize)>,
+}
+
+impl PreparedRenderMesh {
+    pub fn new(mesh: &PolyMesh) -> Result<Self, String> {
+        if mesh.faces.is_empty() || mesh.verts.is_empty() {
+            return Err("cannot render empty mesh".into());
+        }
+        let mut tris: Vec<([usize; 3], Vec3, [f32; 3])> = Vec::with_capacity(mesh.faces.len() * 2);
+        let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
+        let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
+        for (fi, f) in mesh.faces.iter().enumerate() {
+            let n = mesh.face_normal(fi);
+            face_normals.push(n);
+            let nv_f = f.verts.len();
+            for i in 0..nv_f {
+                let u = f.verts[i];
+                let v = f.verts[(i + 1) % nv_f];
+                if u != v {
+                    let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
+                    edge_runs.push(((lo << 32) | hi, fi as u32));
+                }
+            }
+            if n.len_sq() <= 1e-18 {
+                continue;
+            }
+            let base_rgb = if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
+                [mat.color[0], mat.color[1], mat.color[2]]
+            } else {
+                [0.66, 0.75, 0.86]
+            };
+            for tri in mesh.triangulate_face(fi) {
+                tris.push((tri, n, base_rgb));
+            }
+        }
+
+        edge_runs.sort_unstable_by_key(|&(k, _)| k);
+        let cos_thresh = 22.0f64.to_radians().cos();
+        let mut feature_edges: Vec<(usize, usize)> = Vec::new();
+        let mut ei = 0usize;
+        while ei < edge_runs.len() {
+            let key = edge_runs[ei].0;
+            let mut ej = ei + 1;
+            while ej < edge_runs.len() && edge_runs[ej].0 == key {
+                ej += 1;
+            }
+            let is_sharp = if ej - ei != 2 {
+                true
+            } else {
+                let n0 = face_normals[edge_runs[ei].1 as usize];
+                let n1 = face_normals[edge_runs[ei + 1].1 as usize];
+                n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
+            };
+            if is_sharp {
+                feature_edges.push(((key >> 32) as usize, (key & 0xFFFF_FFFF) as usize));
+            }
+            ei = ej;
+        }
+
+        Ok(Self {
+            verts: mesh.verts.clone(),
+            tris,
+            feature_edges,
+        })
+    }
+
+    fn render_views(
+        &self,
+        size: usize,
+        views: &[ViewSpec<'_>],
+        draw_crosshairs: bool,
+        draw_labels: bool,
+        silhouette_only: bool,
+    ) -> Result<RenderedView, String> {
+        let size = size.clamp(64, 2048);
+        let half = size / 2;
+        let mut proj_verts: Vec<[f32; 3]> = vec![[0.0; 3]; self.verts.len()];
+
+        RENDER_POOL.with(|pool| {
+            let mut fb = pool.borrow_mut();
+            fb.reset(size, size);
+
+            for (label, cam, vp) in views {
+                let vpw = (vp.2 - vp.0) as f64;
+                let vph = (vp.3 - vp.1) as f64;
+                let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&self.verts, cam);
+                let u_mid = 0.5 * (u_min + u_max);
+                let v_mid = 0.5 * (v_min + v_max);
+                let u_span = (u_max - u_min).max(1e-4);
+                let v_span = (v_max - v_min).max(1e-4);
+                let d_span = (d_max - d_min).max(1e-4);
+                let inv_d_span = 1.0 / d_span;
+                let label_pad = if draw_labels { 22.0f64.min(vph * 0.12) } else { 0.0 };
+                let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
+                let cx = vp.0 as f64 + 0.5 * vpw;
+                let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
+
+                for (dst, &p) in proj_verts.iter_mut().zip(&self.verts) {
+                    let sx = cx + (p.dot(cam.right) - u_mid) * scale;
+                    let sy = cy - (p.dot(cam.up) - v_mid) * scale;
+                    let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
+                    *dst = [sx as f32, sy as f32, sz as f32];
+                }
+
+                if silhouette_only {
+                    for (ti, n, _) in &self.tris {
+                        if n.dot(cam.fwd) > 0.05 {
+                            continue;
+                        }
+                        fb.raster_tri(proj_verts[ti[0]], proj_verts[ti[1]], proj_verts[ti[2]], [0, 0, 0], *vp);
+                    }
+                    continue;
+                }
+
+                let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
+                let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
+
+                let half_u = 0.5 * (u_max - u_min) * scale;
+                let half_v = 0.5 * (v_max - v_min) * scale;
+                let ssao_vp = (
+                    ((cx - half_u).floor() as i32 - 2).max(vp.0),
+                    ((cy - half_v).floor() as i32 - 2).max(vp.1),
+                    ((cx + half_u).ceil() as i32 + 2).min(vp.2),
+                    ((cy + half_v).ceil() as i32 + 2).min(vp.3),
+                );
+
+                for (ti, n, base) in &self.tris {
+                    if n.dot(cam.fwd) > 0.05 {
+                        continue;
+                    }
+                    let ndotk = n.dot(key_dir).abs();
+                    let ndotf = n.dot(fill_dir).max(0.0);
+                    let hemi = 0.5 + 0.5 * n.z;
+                    let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
+                    let col = [
+                        (base[0] * lum * 255.0).clamp(0.0, 255.0) as u8,
+                        (base[1] * lum * 255.0).clamp(0.0, 255.0) as u8,
+                        (base[2] * lum * 255.0).clamp(0.0, 255.0) as u8,
+                    ];
+                    fb.raster_tri(proj_verts[ti[0]], proj_verts[ti[1]], proj_verts[ti[2]], col, *vp);
+                }
+
+                for &(a, b) in &self.feature_edges {
+                    fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], *vp);
+                }
+
+                apply_ssao_and_silhouettes(&mut fb, ssao_vp);
+
+                if draw_labels {
+                    fb.draw_label(vp.0 + 8, vp.1 + 8, label);
+                }
+            }
+
+            if draw_crosshairs {
+                for x in 0..size as i32 {
+                    fb.set_px(x, half as i32, 196, 204, 218);
+                }
+                for y in 0..size as i32 {
+                    fb.set_px(half as i32, y, 196, 204, 218);
+                }
+            }
+
+            Ok(RenderedView {
+                width: size,
+                height: size,
+                rgb: if silhouette_only { Vec::new() } else { fb.rgb.clone() },
+                zbuf: fb.zbuf.clone(),
+            })
+        })
+    }
+
+    pub fn render_view(&self, size: usize, view: &str) -> Result<RenderedView, String> {
+        let size = size.clamp(64, 2048);
+        let vp = (0, 0, size as i32, size as i32);
+        let (label, cam) = resolve_single_view(view)?;
+        self.render_views(size, &[(&label, cam, vp)], false, false, false)
+    }
+
+    pub fn render_silhouette_mask(&self, size: usize, view: &str) -> Result<(usize, usize, Vec<bool>), String> {
+        let size = size.clamp(64, 2048);
+        let vp = (0, 0, size as i32, size as i32);
+        let (label, cam) = resolve_single_view(view)?;
+        let rv = self.render_views(size, &[(&label, cam, vp)], false, false, true)?;
+        let mask = rv.zbuf.into_iter().map(|z| z < 1.5).collect();
+        Ok((rv.width, rv.height, mask))
+    }
+}
+
+fn render_views_raw(
+    mesh: &PolyMesh,
+    size: usize,
+    views: &[ViewSpec<'_>],
+    draw_crosshairs: bool,
+    draw_labels: bool,
+) -> Result<RenderedView, String> {
+    PreparedRenderMesh::new(mesh)?.render_views(size, views, draw_crosshairs, draw_labels, false)
+}
+
 fn render_views_to_png(
     mesh: &PolyMesh,
     size: usize,
     views: &[ViewSpec<'_>],
     draw_crosshairs: bool,
 ) -> Result<Vec<u8>, String> {
-    if mesh.faces.is_empty() || mesh.verts.is_empty() {
-        return Err("cannot render empty mesh".into());
-    }
     let size = size.clamp(128, 2048);
-    let half = size / 2;
-
-    // Pre-extract indexed triangles with normals & base colors (avoids re-projecting shared verts per face)
-    let mut tris: Vec<([usize; 3], Vec3, [f32; 3])> = Vec::with_capacity(mesh.faces.len() * 2);
-    let mut face_normals: Vec<Vec3> = Vec::with_capacity(mesh.faces.len());
-    let mut edge_runs: Vec<(u64, u32)> = Vec::with_capacity(mesh.faces.len() * 4);
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        let n = mesh.face_normal(fi);
-        face_normals.push(n);
-        let nv_f = f.verts.len();
-        for i in 0..nv_f {
-            let u = f.verts[i];
-            let v = f.verts[(i + 1) % nv_f];
-            if u != v {
-                let (lo, hi) = if u < v { (u as u64, v as u64) } else { (v as u64, u as u64) };
-                edge_runs.push(((lo << 32) | hi, fi as u32));
-            }
-        }
-        if n.len_sq() <= 1e-18 {
-            continue;
-        }
-        let base_rgb = if let Some(mat) = mesh.materials.get(f.mat_id as usize) {
-            [mat.color[0], mat.color[1], mat.color[2]]
-        } else {
-            [0.66, 0.75, 0.86]
-        };
-        for tri in mesh.triangulate_face(fi) {
-            tris.push((tri, n, base_rgb));
-        }
-    }
-
-    // Collect crisp feature edges (dihedral > 22 deg or boundary) with zero per-edge heap allocations
-    edge_runs.sort_unstable_by_key(|&(k, _)| k);
-    let cos_thresh = 22.0f64.to_radians().cos();
-    let mut feature_edges: Vec<(usize, usize)> = Vec::new();
-    let mut ei = 0usize;
-    while ei < edge_runs.len() {
-        let key = edge_runs[ei].0;
-        let mut ej = ei + 1;
-        while ej < edge_runs.len() && edge_runs[ej].0 == key {
-            ej += 1;
-        }
-        let is_sharp = if ej - ei != 2 {
-            true
-        } else {
-            let n0 = face_normals[edge_runs[ei].1 as usize];
-            let n1 = face_normals[edge_runs[ei + 1].1 as usize];
-            n0.len_sq() > 1e-18 && n1.len_sq() > 1e-18 && n0.dot(n1) < cos_thresh
-        };
-        if is_sharp {
-            feature_edges.push(((key >> 32) as usize, (key & 0xFFFF_FFFF) as usize));
-        }
-        ei = ej;
-    }
-
-    // Reusable per-view projected vertex buffer (each vertex projected ONCE per view)
-    let mut proj_verts: Vec<[f32; 3]> = vec![[0.0; 3]; mesh.verts.len()];
-
-    RENDER_POOL.with(|pool| {
-        let mut fb = pool.borrow_mut();
-        fb.reset(size, size);
-
-        for (label, cam, vp) in views {
-            let vpw = (vp.2 - vp.0) as f64;
-            let vph = (vp.3 - vp.1) as f64;
-            let (u_min, u_max, v_min, v_max, d_min, d_max) = project_view_bounds(&mesh.verts, cam);
-            let u_mid = 0.5 * (u_min + u_max);
-            let v_mid = 0.5 * (v_min + v_max);
-            let u_span = (u_max - u_min).max(1e-4);
-            let v_span = (v_max - v_min).max(1e-4);
-            let d_span = (d_max - d_min).max(1e-4);
-            let inv_d_span = 1.0 / d_span;
-            let label_pad = 22.0f64.min(vph * 0.12);
-            let scale = (0.86 * vpw / u_span).min(0.86 * (vph - label_pad) / v_span);
-            let cx = vp.0 as f64 + 0.5 * vpw;
-            let cy = vp.1 as f64 + 0.5 * label_pad + 0.5 * vph;
-
-            for (dst, &p) in proj_verts.iter_mut().zip(&mesh.verts) {
-                let sx = cx + (p.dot(cam.right) - u_mid) * scale;
-                let sy = cy - (p.dot(cam.up) - v_mid) * scale;
-                let sz = (p.dot(cam.fwd) - d_min) * inv_d_span;
-                *dst = [sx as f32, sy as f32, sz as f32];
-            }
-
-            // Light attached gently to camera (studio key + hemisphere fill + rim)
-            let key_dir = (cam.right * 0.45 + cam.up * 0.65 - cam.fwd * 0.62).normalized();
-            let fill_dir = (-cam.right * 0.6 + cam.up * 0.3 - cam.fwd * 0.5).normalized();
-
-            // Tight screen bounds derived directly from projected extents (zero per-triangle overhead!)
-            let half_u = 0.5 * (u_max - u_min) * scale;
-            let half_v = 0.5 * (v_max - v_min) * scale;
-            let ssao_vp = (
-                ((cx - half_u).floor() as i32 - 2).max(vp.0),
-                ((cy - half_v).floor() as i32 - 2).max(vp.1),
-                ((cx + half_u).ceil() as i32 + 2).min(vp.2),
-                ((cy + half_v).ceil() as i32 + 2).min(vp.3),
-            );
-
-            for (ti, n, base) in &tris {
-                // Backface cull on outward-wound solids (cam.fwd points into scene, so front normals have dot < 0)
-                if n.dot(cam.fwd) > 0.05 {
-                    continue;
-                }
-                let ndotk = n.dot(key_dir).abs();
-                let ndotf = n.dot(fill_dir).max(0.0);
-                let hemi = 0.5 + 0.5 * n.z;
-                let lum = (0.24 + 0.16 * hemi + 0.52 * ndotk + 0.18 * ndotf) as f32;
-                let col = [
-                    (base[0] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                    (base[1] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                    (base[2] * lum * 255.0).clamp(0.0, 255.0) as u8,
-                ];
-                fb.raster_tri(proj_verts[ti[0]], proj_verts[ti[1]], proj_verts[ti[2]], col, *vp);
-            }
-
-            // Crisp dark feature edges
-            for &(a, b) in &feature_edges {
-                fb.draw_line_z(proj_verts[a], proj_verts[b], [32, 42, 58], *vp);
-            }
-
-            // Fast branchless 3x3 depth-discontinuity silhouette & screen-space cavity AO pass
-            apply_ssao_and_silhouettes(&mut fb, ssao_vp);
-
-            fb.draw_label(vp.0 + 8, vp.1 + 8, label);
-        }
-
-        if draw_crosshairs {
-            for x in 0..size as i32 {
-                fb.set_px(x, half as i32, 196, 204, 218);
-            }
-            for y in 0..size as i32 {
-                fb.set_px(half as i32, y, 196, 204, 218);
-            }
-        }
-
-        Ok(encode_png_rgb(size as u32, size as u32, &fb.rgb))
-    })
+    let rv = render_views_raw(mesh, size, views, draw_crosshairs, true)?;
+    Ok(encode_png_rgb(rv.width as u32, rv.height as u32, &rv.rgb))
 }
 
-/// Render a 2x2 multi-view orthographic + isometric contact sheet of `mesh` into a PNG file.
-/// `size` is the total square width & height in pixels (e.g. `512` -> four 256x256 views).
+pub fn render_view_buffer(mesh: &PolyMesh, size: usize, view: &str) -> Result<RenderedView, String> {
+    let size = size.clamp(64, 2048);
+    let vp = (0, 0, size as i32, size as i32);
+    let (label, cam) = resolve_single_view(view)?;
+    render_views_raw(mesh, size, &[(&label, cam, vp)], false, false)
+}
+
 pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), String> {
     let bytes = render_quad_png_bytes(mesh, size)?;
     let f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
@@ -434,8 +557,6 @@ pub fn render_quad_png(mesh: &PolyMesh, path: &Path, size: usize) -> Result<(), 
     w.flush().map_err(|e| e.to_string())
 }
 
-/// Render a 2x2 studio contact sheet directly to PNG bytes in memory (<3 ms for 512x512).
-/// Each quadrant independently frames the mesh's exact 2D projected extents so elongated props stay readable.
 pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
     let half = size / 2;
@@ -452,52 +573,15 @@ pub fn render_quad_png_bytes(mesh: &PolyMesh, size: usize) -> Result<Vec<u8>, St
     render_views_to_png(mesh, size, &views, true)
 }
 
-/// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) directly to PNG bytes.
 pub fn render_view_png_bytes(mesh: &PolyMesh, size: usize, view: &str) -> Result<Vec<u8>, String> {
     let size = size.clamp(128, 2048);
-    let vp = (0, 0, size as i32, size as i32);
-    match view.to_ascii_lowercase().as_str() {
-        "quad" | "all" => render_quad_png_bytes(mesh, size),
-        "front" | "f" => render_views_to_png(
-            mesh,
-            size,
-            &[("FRONT", OrthoCam::from_dir(Vec3::new(0.0, 1.0, 0.0), Vec3::Z), vp)],
-            false,
-        ),
-        "back" | "b" => render_views_to_png(
-            mesh,
-            size,
-            &[("BACK", OrthoCam::from_dir(Vec3::new(0.0, -1.0, 0.0), Vec3::Z), vp)],
-            false,
-        ),
-        "right" | "r" => render_views_to_png(
-            mesh,
-            size,
-            &[("RIGHT", OrthoCam::from_dir(Vec3::new(-1.0, 0.0, 0.0), Vec3::Z), vp)],
-            false,
-        ),
-        "left" | "l" => render_views_to_png(
-            mesh,
-            size,
-            &[("LEFT", OrthoCam::from_dir(Vec3::new(1.0, 0.0, 0.0), Vec3::Z), vp)],
-            false,
-        ),
-        "top" | "t" => render_views_to_png(
-            mesh,
-            size,
-            &[("TOP", OrthoCam::from_dir(Vec3::new(0.0, 0.0, -1.0), Vec3::Y), vp)],
-            false,
-        ),
-        "iso" | "hero" => render_views_to_png(
-            mesh,
-            size,
-            &[("ISO", OrthoCam::from_dir(Vec3::new(-1.0, 1.0, -0.78), Vec3::Z), vp)],
-            false,
-        ),
-        other => Err(format!(
-            "unknown render view '{other}' (expected quad|front|back|right|left|top|iso)"
-        )),
+    let lower = view.trim().to_ascii_lowercase();
+    if lower == "quad" || lower == "all" {
+        return render_quad_png_bytes(mesh, size);
     }
+    let vp = (0, 0, size as i32, size as i32);
+    let (label, cam) = resolve_single_view(view)?;
+    render_views_to_png(mesh, size, &[(&label, cam, vp)], false)
 }
 
 /// Render a named view (`quad`, `front`, `back`, `right`, `left`, `top`, `iso`) to a PNG file.
@@ -747,7 +831,7 @@ impl BitWriter {
 
 /// Zero-dependency pure-Rust L1-streaming PNG encoder (2-row ring buffer = ~3 KB instead of 786 KB!).
 /// Combines PNG Sub-filter + RFC 1951 Fixed-Huffman LZ77/RLE + incremental Adler-32 in one L1-hot pass.
-fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
+pub fn encode_png_rgb(w: u32, h: u32, rgb: &[u8]) -> Vec<u8> {
     let row_len = (w as usize) * 3;
     let stride = 1 + row_len;
     let raw_len = (h as usize) * stride;

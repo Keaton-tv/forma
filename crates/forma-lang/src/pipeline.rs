@@ -350,6 +350,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
         "checkpoint" | "rollback" | "del" | "remove" | "units" | "unit" => 1,
+        "socket" => 3,
         "undo" => 0,
         "box" => 3,
         "cyl" | "cylinder" | "prism" => 4,
@@ -408,7 +409,7 @@ fn check_positional_count(n: usize, max: Option<usize>, allowed_kw: Option<&[&st
 const CALL_NAMES: &[&str] = &[
     "box", "cyl", "cylinder", "prism", "cone", "frustum", "sphere", "torus", "revolve", "arc_tube", "tube", "extrude2d",
     "pipe", "hollow_cyl", "loft", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
-    "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "sqrt", "sin",
+    "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "socket", "del", "remove", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
 ];
 
@@ -481,6 +482,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "section" => &["part", "p", "z"],
         "checkpoint" | "rollback" | "del" | "remove" => &["name", "tag"],
         "units" | "unit" => &["name", "unit"],
+        "socket" => &["name", "at", "pos", "position", "rot", "rotate"],
         "undo" => &[],
         "box" => &["sx", "x", "w", "width", "sy", "y", "d", "depth", "sz", "z", "h", "height", "rot", "rotate", "at", "center", "z0"],
         "cyl" | "cylinder" | "prism" => &["r", "radius", "h", "height", "len", "length", "segs", "segments", "sides", "axis", "rot", "rotate", "at", "center", "z0"],
@@ -1373,6 +1375,31 @@ impl<'a> Parser<'a> {
             "units" | "unit" => {
                 let name = pos.first().or_else(|| kw.get("unit")).or_else(|| kw.get("name")).ok_or(format!("{ctx}: missing unit name (m, cm, mm, um, in, ft)"))?.as_str(&ctx)?;
                 self.scene.unit = forma_core::Unit::parse(name).map_err(|e| format!("{ctx}: {e}"))?;
+                return Ok(Val::Bool(true));
+            }
+            "socket" => {
+                let sname = pos
+                    .first()
+                    .or_else(|| kw.get("name"))
+                    .ok_or(format!("{ctx}: missing socket name"))?
+                    .as_str(&ctx)?;
+                let at = kw
+                    .get("at")
+                    .or_else(|| kw.get("pos"))
+                    .or_else(|| kw.get("position"))
+                    .or_else(|| pos.get(1))
+                    .ok_or(format!("{ctx}: missing socket position 'at=(x,y,z)'"))?
+                    .as_vec3(&ctx)?;
+                let rot = kw
+                    .get("rot")
+                    .or_else(|| kw.get("rotate"))
+                    .or_else(|| pos.get(2))
+                    .map(|v| v.as_vec3(&ctx))
+                    .transpose()?
+                    .unwrap_or(Vec3::ZERO);
+                self.scene
+                    .add_socket(sname, at, rot)
+                    .map_err(|e| format!("{ctx}: {e}"))?;
                 return Ok(Val::Bool(true));
             }
             "undo" => {
